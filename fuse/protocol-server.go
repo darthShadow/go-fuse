@@ -47,10 +47,18 @@ func (ps *protocolServer) onUnmount() {
 }
 
 func (ps *protocolServer) handleRequest(h *operationHandler, req *request) {
-	req.ctx = newRequestContext(req)
-	ps.addInflight(req)
+	// FORGET and BATCH_FORGET pass no context and have no reply,
+	// so there is nothing to interrupt.
+	op := req.inHeader().Opcode
+	tracked := op != _OP_FORGET && op != _OP_BATCH_FORGET
+	if tracked {
+		req.ctx = newRequestContext(req)
+		ps.addInflight(req)
+	}
 	defer func() {
-		ps.dropInflight(req)
+		if tracked {
+			ps.dropInflight(req)
+		}
 		req.finish()
 	}()
 
