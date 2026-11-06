@@ -108,9 +108,7 @@ func TestForget(t *testing.T) {
 
 	bridge := rawFS.(*rawBridge)
 	liveNodes := func() int {
-		bridge.ids.mu.Lock()
-		defer bridge.ids.mu.Unlock()
-		return len(bridge.ids.nodes)
+		return identityNodeCount(&bridge.ids)
 	}
 
 	last := liveNodes()
@@ -324,10 +322,7 @@ func TestForgetAfterExclusiveRegistration(t *testing.T) {
 	}
 
 	bridge := root.EmbeddedInode().bridge
-	bridge.ids.mu.Lock()
-	_, ok := bridge.ids.nodes[n1.nodeId]
-	bridge.ids.mu.Unlock()
-	if ok {
+	if bridge.ids.node(n1.nodeId) != nil {
 		t.Errorf("nodeid %d still registered after FORGET", n1.nodeId)
 	}
 }
@@ -360,9 +355,7 @@ func TestNotifyEntryForgetsSubtree(t *testing.T) {
 
 	bridge := root.EmbeddedInode().bridge
 	liveNodes := func() int {
-		bridge.ids.mu.Lock()
-		defer bridge.ids.mu.Unlock()
-		return len(bridge.ids.nodes)
+		return identityNodeCount(&bridge.ids)
 	}
 	if got, want := liveNodes(), 203; got != want {
 		t.Fatalf("got %d live nodes, want %d", got, want)

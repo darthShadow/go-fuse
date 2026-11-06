@@ -56,9 +56,7 @@ func TestForgetClient(t *testing.T) {
 	}
 
 	liveNodes := func() int {
-		bridge.ids.mu.Lock()
-		defer bridge.ids.mu.Unlock()
-		return len(bridge.ids.nodes)
+		return identityNodeCount(&bridge.ids)
 	}
 	if got, want := liveNodes(), 1+100+100*100; got != want {
 		t.Fatalf("got %d live nodes before forget, want %d", got, want)
