@@ -67,7 +67,7 @@ func (ps *protocolServer) handleRequest(h *operationHandler, req *request) {
 	} else if req.status != OK {
 		// Reply with the error from parsing the request.
 	} else if req.inHeader().NodeId == pollHackInode ||
-		req.inHeader().NodeId == FUSE_ROOT_ID && h.FileNames > 0 && req.filename() == pollHackName {
+		req.inHeader().NodeId == FUSE_ROOT_ID && h.FileNames > 0 && filenameEquals(req, pollHackName) {
 		doPollHackLookup(ps, req)
 	} else {
 		func() {
@@ -123,6 +123,19 @@ func (ps *protocolServer) handleRequest(h *operationHandler, req *request) {
 	if ps.opts.Debug {
 		ps.opts.Logger.Println(req.OutputDebug())
 	}
+}
+
+func filenameEquals(req *request, name string) bool {
+	payload := req.inPayload
+	if len(payload) < len(name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if payload[i] != name[i] {
+			return false
+		}
+	}
+	return len(payload) == len(name) || payload[len(name)] == 0
 }
 
 func (ps *protocolServer) addInflight(req *request) {

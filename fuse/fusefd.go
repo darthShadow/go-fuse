@@ -41,6 +41,7 @@ type fuseFD struct {
 	reqMu                sync.Mutex
 	reqReaders           int
 	inflightRequestBytes int
+	readBufs             [][]byte // LIFO free list guarded by reqMu.
 
 	// stopped is set by stopReading. Protected by reqMu.
 	stopped bool
@@ -55,13 +56,13 @@ type fuseFD struct {
 	wakeFD int
 
 	// Shared pools owned by Server.
-	reqPool  *sync.Pool
-	readPool *sync.Pool
-	buffers  *bufferPool
+	reqPool *sync.Pool
+	buffers *bufferPool
 
 	// Accounting constants, set by Server.setMaxWrite.
 	reqAllocBytes int
 	readBufBytes  int
+	readBufSize   int
 }
 
 // newFuseFD returns a fuseFD for s, ready to read from fd.
@@ -83,8 +84,8 @@ func (s *Server) newFuseFD(fd int, maxReaders int) (*fuseFD, error) {
 		file:                    file,
 		conn:                    conn,
 		reqPool:                 &s.reqPool,
-		readPool:                &s.readPool,
 		buffers:                 &s.buffers,
+		readBufs:                make([][]byte, 0, maxReaders+1),
 		reqAllocBytes:           reqAllocBytes,
 		wakeFD:                  -1,
 	}
@@ -221,10 +222,13 @@ func (f *fuseFD) readRequest() (req *requestAlloc, needReader bool, code syscall
 		return nil, false, OK
 	}
 	f.reqReaders++
+	dest := f.getReadBufLocked()
 	f.reqMu.Unlock()
 
 	req = f.reqPool.Get().(*requestAlloc)
-	dest := f.readPool.Get().([]byte)
+	if dest == nil {
+		dest = f.newReadBuf()
+	}
 
 	req.call.fuseFD = f
 	n, err := req.call.read(dest)
@@ -306,8 +310,43 @@ func (f *fuseFD) requestBytes() int {
 	return f.reqAllocBytes + f.readBufBytes
 }
 
+// setReadBufSizes sets the size of the read buffers and drops the free
+// list, whose buffers have the previous size.
+func (f *fuseFD) setReadBufSizes(readBufSize, readBufBytes int) {
+	f.reqMu.Lock()
+	defer f.reqMu.Unlock()
+	f.readBufSize = readBufSize
+	f.readBufBytes = readBufBytes
+	clear(f.readBufs)
+	f.readBufs = f.readBufs[:0]
+}
+
+func (f *fuseFD) newReadBuf() []byte {
+	// O_DIRECT typically requires buffers aligned to
+	// blocksize (see man 2 open), but requirements vary
+	// across file systems. Presumably, we could also fix
+	// this by reading the requests using readv.
+	buf := make([]byte, f.readBufBytes)
+	return alignSlice(buf, unsafe.Sizeof(WriteIn{}), logicalBlockSize, uintptr(f.readBufSize))
+}
+
+// getReadBufLocked requires reqMu to be held.
+func (f *fuseFD) getReadBufLocked() []byte {
+	if len(f.readBufs) == 0 {
+		return nil
+	}
+	last := len(f.readBufs) - 1
+	buf := f.readBufs[last]
+	f.readBufs[last] = nil
+	f.readBufs = f.readBufs[:last]
+	return buf
+}
+
+// putReadBuf requires reqMu to be held.
 func (f *fuseFD) putReadBuf(buf []byte) {
-	f.readPool.Put(buf)
+	if len(f.readBufs) < cap(f.readBufs) {
+		f.readBufs = append(f.readBufs, buf)
+	}
 	f.inflightRequestBytes -= f.readBufBytes
 }
 
@@ -330,6 +369,8 @@ func (f *fuseFD) close() error {
 		syscall.Close(efd)
 	}
 	f.epollFDs = nil
+	// Idle read buffers would stay reachable through a retained Server.
+	f.readBufs = nil
 	f.reqMu.Unlock()
 	return err
 }

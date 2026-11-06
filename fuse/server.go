@@ -50,16 +50,13 @@ type Server struct {
 	// Pool for request structs.
 	reqPool sync.Pool
 
-	// Pool for raw requests data
-	readPool sync.Pool
-
 	singleReader bool
 	serving      atomic.Bool // for preventing duplicate Serve() calls
 
 	// lifeMu serializes Start, Stop and Shutdown.
 	lifeMu sync.Mutex
 
-	// stateMu protects state, loops, loopsZero and dead.
+	// stateMu protects state, loops, loopsZero, dead and readErr.
 	stateMu sync.Mutex
 	state   serverState
 
@@ -70,6 +67,9 @@ type Server struct {
 
 	// dead is set when reading failed, eg. after unmount.
 	dead bool
+
+	// readErr is the first read error that was not an unmount. See Err.
+	readErr error
 
 	// done is closed when the server is closed.
 	done chan struct{}
@@ -132,7 +132,8 @@ func defaultMountOptions(opts *MountOptions) MountOptions {
 
 // NewServer creates a FUSE server and attaches ("mounts") it to the
 // `mountPoint` directory. It is NewMount and Mount.Mount, followed by
-// NewServerFromDev.
+// NewServerFromDev. If setting up the server fails after the mount
+// was attached, NewServer unmounts it again.
 //
 // See the "Mount styles" section in the package documentation if you want to
 // know about the inner workings of the mount process. Usually you do not.
@@ -147,8 +148,19 @@ func NewServer(fs RawFileSystem, mountPoint string, opts *MountOptions) (*Server
 	if err != nil {
 		return nil, err
 	}
-	return newServerFromDev(fs, d, m, &o)
+	s, err := newServerFromDevFunc(fs, d, m, &o)
+	if err != nil && !m.magic() {
+		// The mount is attached, and no server will serve it.
+		if uerr := m.Unmount(); uerr != nil {
+			err = fmt.Errorf("%w; unmount after failed setup: %v", err, uerr)
+		}
+	}
+	return s, err
 }
+
+// newServerFromDevFunc is newServerFromDev; tests replace it to make
+// the setup fail after the mount.
+var newServerFromDevFunc = newServerFromDev
 
 // NewServerFromDev creates a server for the FUSE device d. If the
 // connection was not negotiated yet, it reads INIT from the kernel, and
@@ -223,18 +235,7 @@ func newServerFromDev(fs RawFileSystem, d *Dev, m *Mount, o *MountOptions) (*Ser
 // maxWrite bytes of data. It must be called while no request is read.
 func (s *Server) setMaxWrite(maxWrite int) {
 	readBufSize, readBufBytes, _ := requestAccountingSizes(maxWrite)
-	s.readPool = sync.Pool{
-		New: func() any {
-			// O_DIRECT typically requires buffers aligned to
-			// blocksize (see man 2 open), but requirements vary
-			// across file systems. Presumably, we could also fix
-			// this by reading the requests using readv.
-			buf := make([]byte, readBufBytes)
-			buf = alignSlice(buf, unsafe.Sizeof(WriteIn{}), logicalBlockSize, uintptr(readBufSize))
-			return buf
-		},
-	}
-	s.fuseFD.readBufBytes = readBufBytes
+	s.fuseFD.setReadBufSizes(readBufSize, readBufBytes)
 }
 
 // applyNegotiated sizes the read buffers and enables splice for
@@ -346,9 +347,20 @@ func (s *Server) Serve() {
 	s.Wait()
 }
 
-// Wait waits until the server is closed.
+// Wait waits until the server is closed. Err then reports why.
 func (s *Server) Wait() {
 	<-s.done
+}
+
+// Err returns the error that made the server stop reading requests,
+// when reading from the FUSE device failed for a reason other than an
+// unmount. It is nil if the server was closed by an unmount or by
+// Shutdown, and while the server is running. Call it after Wait
+// returns.
+func (s *Server) Err() error {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.readErr
 }
 
 type serverState int
@@ -461,6 +473,17 @@ func (s *Server) loopDone() {
 	if finish {
 		s.finish()
 	}
+}
+
+// fail records err as the reason reading failed, and marks the server
+// dead. Only the first error is kept.
+func (s *Server) fail(err error) {
+	s.stateMu.Lock()
+	if s.readErr == nil {
+		s.readErr = err
+	}
+	s.stateMu.Unlock()
+	s.markDead()
 }
 
 // markDead marks reading as failed for good, so readers exit, and
@@ -608,7 +631,7 @@ exit:
 			break exit
 		default: // some other error?
 			s.opts.Logger.Printf("Failed to read from fuse conn: %v", errNo)
-			s.markDead()
+			s.fail(fmt.Errorf("fuse: read from connection: %w", errNo))
 			break exit
 		}
 

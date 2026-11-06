@@ -162,19 +162,31 @@ func (n *notifier) notifyWrite(req *request) syscall.Errno {
 	return notifyWrite(n.writev, n.opts, req)
 }
 
+func notifyCodeOf(opcode uint32) notifyCode {
+	switch opcode {
+	case _OP_NOTIFY_INVAL_INODE:
+		return notifyInvalInode
+	case _OP_NOTIFY_INVAL_ENTRY:
+		return notifyInvalEntry
+	case _OP_NOTIFY_STORE_CACHE:
+		return notifyStore
+	case _OP_NOTIFY_RETRIEVE_CACHE:
+		return notifyRetrieve
+	case _OP_NOTIFY_DELETE:
+		return notifyDelete
+	case _OP_NOTIFY_PRUNE:
+		return notifyPrune
+	default:
+		return 0
+	}
+}
+
 func newNotifyRequest(opcode uint32) *request {
 	r := &request{
 		inputBuf:     make([]byte, unsafe.Sizeof(InHeader{})),
 		outHeaderBuf: make([]byte, sizeOfOutHeader),
 		outDataBuf:   make([]byte, getHandler(opcode).OutputSize),
-		notifyCode: map[uint32]notifyCode{
-			_OP_NOTIFY_INVAL_INODE:    notifyInvalInode,
-			_OP_NOTIFY_INVAL_ENTRY:    notifyInvalEntry,
-			_OP_NOTIFY_STORE_CACHE:    notifyStore,
-			_OP_NOTIFY_RETRIEVE_CACHE: notifyRetrieve,
-			_OP_NOTIFY_DELETE:         notifyDelete,
-			_OP_NOTIFY_PRUNE:          notifyPrune,
-		}[opcode],
+		notifyCode:   notifyCodeOf(opcode),
 	}
 	r.inHeader().Opcode = opcode
 	return r
